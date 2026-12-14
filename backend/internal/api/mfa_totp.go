@@ -232,7 +232,18 @@ func MFATOTPVerify(store *Store) http.HandlerFunc {
 			return
 		}
 
-		if !auth.VerifyTOTP(secret, req.Code) {
+		step, matched := auth.MatchTOTPStep(secret, req.Code, time.Now())
+		if matched {
+			// Single-use: a code already accepted (here or for step-up) is
+			// treated exactly like a wrong one, attempt accounting included.
+			used, err := consumeTOTPStep(ctx, store, adminID, step)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "Failed to verify code")
+				return
+			}
+			matched = used
+		}
+		if !matched {
 			_, retryAfter, recErr := recordMFAFailure(ctx, store, r, tokenHash)
 			if recErr != nil {
 				if errors.Is(recErr, errNoPendingMFA) {
@@ -425,7 +436,8 @@ func MFAEnrollTOTPFinish(store *Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "Failed to verify code")
 			return
 		}
-		if !auth.VerifyTOTP(secret, req.Code) {
+		enrollStep, ok := auth.MatchTOTPStep(secret, req.Code, time.Now())
+		if !ok {
 			_, retryAfter, recErr := recordMFAFailure(ctx, store, r, tokenHash)
 			if recErr != nil {
 				if errors.Is(recErr, errNoPendingMFA) {
@@ -445,9 +457,9 @@ func MFAEnrollTOTPFinish(store *Store) http.HandlerFunc {
 			return
 		}
 		if _, err := store.pool.Exec(ctx, `
-			UPDATE admins SET totp_secret_encrypted = $1, totp_enabled = true, updated_at = now()
+			UPDATE admins SET totp_secret_encrypted = $1, totp_enabled = true, totp_last_used_step = $3, updated_at = now()
 			WHERE id = $2
-		`, encrypted, adminID); err != nil {
+		`, encrypted, adminID, enrollStep); err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to enable authenticator app")
 			return
 		}
@@ -726,7 +738,8 @@ func AddTOTPFinish(store *Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "Failed to verify code")
 			return
 		}
-		if !auth.VerifyTOTP(secret, req.Code) {
+		enrollStep, ok := auth.MatchTOTPStep(secret, req.Code, time.Now())
+		if !ok {
 			writeMFAError(w, http.StatusBadRequest, "mfa_invalid", "That code is not valid")
 			return
 		}
@@ -737,9 +750,9 @@ func AddTOTPFinish(store *Store) http.HandlerFunc {
 			return
 		}
 		if _, err := store.pool.Exec(ctx, `
-			UPDATE admins SET totp_secret_encrypted = $1, totp_enabled = true, updated_at = now()
+			UPDATE admins SET totp_secret_encrypted = $1, totp_enabled = true, totp_last_used_step = $3, updated_at = now()
 			WHERE id = $2
-		`, encrypted, adminID); err != nil {
+		`, encrypted, adminID, enrollStep); err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to enable authenticator app")
 			return
 		}
@@ -799,7 +812,7 @@ func AddTOTPRemove(store *Store) http.HandlerFunc {
 
 		if _, err := store.pool.Exec(ctx, `
 			UPDATE admins
-			SET totp_enabled = false, totp_secret_encrypted = NULL, backup_codes_hash = NULL, updated_at = now()
+			SET totp_enabled = false, totp_secret_encrypted = NULL, totp_last_used_step = NULL, backup_codes_hash = NULL, updated_at = now()
 			WHERE id = $1
 		`, adminID); err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to remove authenticator app")

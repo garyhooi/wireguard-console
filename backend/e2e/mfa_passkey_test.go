@@ -93,6 +93,7 @@ func pkSeedAdmin(t *testing.T, dbURL, email, role string) string {
 
 func pkTOTPCode(t *testing.T, secret string) string {
 	t.Helper()
+	resetTOTPReplayGuard(t) // see currentTOTPCode
 	code, err := totp.GenerateCode(secret, time.Now())
 	if err != nil {
 		t.Fatalf("generate TOTP code: %v", err)

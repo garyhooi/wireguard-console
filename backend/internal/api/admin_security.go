@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -33,6 +34,17 @@ import (
 // stepUpRequest is the shared body shape of step-up-gated actions.
 type stepUpRequest struct {
 	Code string `json:"code"`
+}
+
+// decodeStepUpRequest reads the optional {"code"} body of a step-up-gated
+// action. An empty body is an empty code (the grace window or a passkey stamp
+// may still authorize it); malformed JSON is an error.
+func decodeStepUpRequest(r *http.Request) (stepUpRequest, error) {
+	var req stepUpRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		return req, err
+	}
+	return req, nil
 }
 
 // verifyActorMFA confirms the acting admin's own MFA factor before a sensitive
@@ -106,9 +118,17 @@ func checkActorMFACode(w http.ResponseWriter, r *http.Request, ctx context.Conte
 			writeError(w, http.StatusInternalServerError, "Failed to read MFA secret")
 			return false
 		}
-		if auth.VerifyTOTP(secret, trimmed) {
-			stampStepUp(ctx, store, sessionHash)
-			return true
+		if step, ok := auth.MatchTOTPStep(secret, trimmed, time.Now()); ok {
+			used, err := consumeTOTPStep(ctx, store, actorID, step)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "Failed to verify MFA code")
+				return false
+			}
+			if used {
+				stampStepUp(ctx, store, sessionHash)
+				return true
+			}
+			// A replayed code falls through and is rejected below.
 		}
 	}
 
@@ -132,6 +152,21 @@ func checkActorMFACode(w http.ResponseWriter, r *http.Request, ctx context.Conte
 
 	writeMFAError(w, http.StatusUnauthorized, "mfa_invalid", "Invalid verification code")
 	return false
+}
+
+// consumeTOTPStep atomically records step as the admin's last accepted TOTP
+// time step. It returns false when that step (or a later one) was already
+// used, which makes every authenticator code single-use across login and
+// step-up, and lets concurrent submissions of one code succeed at most once.
+func consumeTOTPStep(ctx context.Context, store *Store, adminID uuid.UUID, step int64) (bool, error) {
+	tag, err := store.pool.Exec(ctx, `
+		UPDATE admins SET totp_last_used_step = $2
+		WHERE id = $1 AND (totp_last_used_step IS NULL OR totp_last_used_step < $2)
+	`, adminID, step)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // passkeyStepUpValidity is how long a completed passkey step-up ceremony may be
@@ -243,7 +278,7 @@ func ResetAdminMFA(store *Store) http.HandlerFunc {
 			`DELETE FROM webauthn_credentials WHERE admin_id = $1`,
 			`DELETE FROM webauthn_users WHERE admin_id = $1`,
 			`UPDATE admins
-			 SET totp_enabled = false, totp_secret_encrypted = NULL, backup_codes_hash = NULL, updated_at = now()
+			 SET totp_enabled = false, totp_secret_encrypted = NULL, totp_last_used_step = NULL, backup_codes_hash = NULL, updated_at = now()
 			 WHERE id = $1`,
 		}
 		for _, stmt := range statements {

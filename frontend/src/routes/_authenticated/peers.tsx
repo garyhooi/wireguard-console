@@ -4,6 +4,8 @@ import { useCan } from '../../lib/permissions'
 import { userLabel } from '../../lib/userLabel'
 import { fmtDateTime } from '../../lib/timezone'
 import { configFileName } from '../../lib/filename'
+import { ConfirmMFA } from '../../lib/ConfirmMFA'
+import { isMFAError, useStepUpMinutes } from '../../lib/stepup'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import QRCode from 'qrcode'
@@ -122,6 +124,33 @@ export function PeersPage() {
   // sent — prevents an accidental click on "Email link" from emailing
   // the user immediately.
   const [confirmResendPeer, setConfirmResendPeer] = useState<Peer | null>(null)
+  // Step-up MFA gate: downloading a config, showing its QR code and
+  // re-sending its config link all expose the peer's private key, so the
+  // admin must confirm with their own factor. run() receives the entered
+  // code ('' after a passkey).
+  const [pendingMFA, setPendingMFA] = useState<{
+    label: string
+    run: (code: string) => Promise<void>
+  } | null>(null)
+
+  // MFA step-up grace: try the action without a code first — the server
+  // accepts it when this session already verified within the window (or a
+  // fresh passkey step-up stamped it). Only when the server answers with an
+  // MFA step-up error do we open the confirmation modal.
+  const stepUpMinutes = useStepUpMinutes()
+  const gateMFA = (label: string, run: (code: string) => Promise<void>) => {
+    if (stepUpMinutes <= 0) {
+      setPendingMFA({ label, run }) // grace off — ask immediately
+      return
+    }
+    run('').catch((e) => {
+      if (isMFAError(e)) {
+        setPendingMFA({ label, run })
+      } else {
+        setError(e instanceof Error ? e.message : String(e))
+      }
+    })
+  }
 
   const { data: smtp } = useQuery<{ configured: boolean }>({
     queryKey: ['smtp-config'],
@@ -267,19 +296,22 @@ export function PeersPage() {
     onError: (e: Error) => setError(e.message),
   })
 
-  const resendMutation = useMutation({
-    mutationFn: async (peer: Peer) => {
-      setResendingId(peer.id)
-      return apiJson<{ config_link?: string }>(`/api/peers/${peer.id}/resend-config-email`, { method: 'POST' })
-    },
-    onSuccess: (data, peer) => {
+  // Not a useMutation: errors must propagate to gateMFA / ConfirmMFA so an
+  // MFA step-up rejection opens (or stays in) the confirmation modal.
+  const resendConfigEmail = async (peer: Peer, code: string) => {
+    setResendingId(peer.id)
+    try {
+      const data = await apiJson<{ config_link?: string }>(`/api/peers/${peer.id}/resend-config-email`, {
+        method: 'POST',
+        body: { code },
+      })
       setResent({ peerName: peer.name, link: data.config_link || '' })
       setResentCopied(false)
       setError('')
-    },
-    onError: (e: Error) => setError(e.message),
-    onSettled: () => setResendingId(''),
-  })
+    } finally {
+      setResendingId('')
+    }
+  }
 
   const copyResentLink = async () => {
     if (!resent?.link) return
@@ -297,33 +329,41 @@ export function PeersPage() {
     }
   }
 
-  const fetchConfigText = async (peer: Peer): Promise<string | null> => {
-    const res = await apiFetch(`/api/peers/${peer.id}/config`)
+  // The config carries the peer's private key: POST with the step-up code.
+  // Throws (with the server's error code) so gateMFA / ConfirmMFA can tell
+  // an MFA rejection from a real failure.
+  const fetchConfigText = async (peer: Peer, code: string): Promise<string> => {
+    const res = await apiFetch(`/api/peers/${peer.id}/config`, { method: 'POST', body: { code } })
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}))
-      setError(err.error || 'Failed to get config')
-      return null
+      const j = (await res.json().catch(() => ({}))) as { error?: string; code?: string }
+      const err = new Error(j.error || 'Failed to get config') as Error & { code?: string }
+      err.code = j.code
+      throw err
     }
     return res.text()
   }
 
-  const downloadConfig = async (peer: Peer) => {
-    const text = await fetchConfigText(peer)
-    if (!text) return
-    const blob = new Blob([text], { type: 'text/plain' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = configFileName(peer.name)
-    a.click()
-    URL.revokeObjectURL(url)
+  const downloadConfig = (peer: Peer) => {
+    gateMFA(`download the config for peer "${peer.name}"`, async (code) => {
+      const text = await fetchConfigText(peer, code)
+      const blob = new Blob([text], { type: 'text/plain' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = configFileName(peer.name)
+      a.click()
+      URL.revokeObjectURL(url)
+      setError('')
+    })
   }
 
-  const showQR = async (peer: Peer) => {
-    const text = await fetchConfigText(peer)
-    if (!text) return
-    const dataUrl = await QRCode.toDataURL(text, { width: 320, margin: 1 })
-    setQr({ name: peer.name, dataUrl })
+  const showQR = (peer: Peer) => {
+    gateMFA(`show the QR code for peer "${peer.name}"`, async (code) => {
+      const text = await fetchConfigText(peer, code)
+      const dataUrl = await QRCode.toDataURL(text, { width: 320, margin: 1 })
+      setQr({ name: peer.name, dataUrl })
+      setError('')
+    })
   }
 
   if (isLoading) {
@@ -584,8 +624,11 @@ export function PeersPage() {
               disabled={resendingId === confirmResendPeer?.id}
               onClick={() => {
                 if (confirmResendPeer) {
+                  const peer = confirmResendPeer
                   setConfirmResendPeer(null)
-                  resendMutation.mutate(confirmResendPeer)
+                  gateMFA(`email a new config link for peer "${peer.name}"`, (code) =>
+                    resendConfigEmail(peer, code),
+                  )
                 }
               }}
             >
@@ -743,6 +786,20 @@ export function PeersPage() {
           </div>
         </div>
       )}
+
+      {/* Step-up MFA: download / QR / re-send a peer config */}
+      <ConfirmMFA
+        open={pendingMFA !== null}
+        onClose={() => setPendingMFA(null)}
+        title="Confirm with MFA"
+        description={
+          pendingMFA
+            ? `Confirm this action with your passkey or an authenticator code to ${pendingMFA.label}.`
+            : undefined
+        }
+        onSubmit={pendingMFA ? pendingMFA.run : null}
+        submitLabel="Authorize"
+      />
     </div>
   )
 }

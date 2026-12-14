@@ -83,6 +83,17 @@ func CreatePeerAccessLink(store *Store) http.HandlerFunc {
 		ctx := context.Background()
 		adminID := getAdminID(r)
 
+		// The link serves the peer's private key to whoever holds it, so
+		// minting one is gated exactly like downloading the config.
+		req, err := decodeStepUpRequest(r)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid request body")
+			return
+		}
+		if !verifyActorMFA(w, r, ctx, store, adminID, req.Code) {
+			return
+		}
+
 		configLink, expiresInHours, err := issuePeerAccessLink(ctx, store.pool, peerID)
 		if err != nil {
 			if err == errPeerNotActive {

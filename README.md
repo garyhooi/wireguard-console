@@ -183,6 +183,8 @@ Every admin must complete a second factor after the password: a **passkey** (Tou
 - **Changing an admin's email resets their passkeys.** Passkeys are bound to the account identity, so the console warns before the change and requires explicit confirmation; authenticator-app codes and recovery codes keep working (Directory → Admins → Edit). Use **Reset MFA** if the admin also lost their other factors.
 - **Recovery**: a super admin can reset another admin's MFA from **Directory → Admins → Reset MFA** (their sessions are signed out and they re-enroll at next sign-in). Save the recovery codes shown at enrollment.
 - **Policy**: Configuration → Security can require authenticator app, passkey, or both for every admin (default: at least one).
+- **Authenticator codes are single-use.** A code that already signed you in (or confirmed an action) is refused if submitted again, so after signing in wait for the next code before confirming a sensitive action.
+- **Peer secrets need a step-up.** Downloading a peer config, showing its QR code, or issuing / re-sending its config link reveals the peer's private key, so it asks for your MFA confirmation like viewing a server's host setup does.
 
 ## Admin roles, policies & groups
 

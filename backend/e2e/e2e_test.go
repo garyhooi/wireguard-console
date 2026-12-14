@@ -582,13 +582,42 @@ func enableTOTPFor(t *testing.T, a authn) string {
 }
 
 // currentTOTPCode returns a valid TOTP code for the secret at this instant.
+//
+// The server accepts each authenticator time step once (replay protection),
+// but this suite performs far more MFA steps than there are 30-second steps
+// in a run. So before handing out a code it clears the server's record of the
+// last used step, which is what waiting for the next step would achieve.
+// TestTOTPCodeIsSingleUse exercises the replay guard itself and deliberately
+// does not go through this helper between its uses.
 func currentTOTPCode(t *testing.T, secret string) string {
 	t.Helper()
+	resetTOTPReplayGuard(t)
 	code, err := totp.GenerateCode(secret, time.Now())
 	if err != nil {
 		t.Fatalf("generate totp: %v", err)
 	}
 	return code
+}
+
+var (
+	guardPoolOnce sync.Once
+	guardPool     *pgxpool.Pool
+	guardPoolErr  error
+)
+
+// resetTOTPReplayGuard forgets every admin's last accepted TOTP step (test
+// database only), so the next code for the current step is accepted again.
+func resetTOTPReplayGuard(t *testing.T) {
+	t.Helper()
+	guardPoolOnce.Do(func() {
+		guardPool, guardPoolErr = pgxpool.New(context.Background(), os.Getenv("TEST_DATABASE_URL"))
+	})
+	if guardPoolErr != nil {
+		t.Fatalf("replay-guard reset connect: %v", guardPoolErr)
+	}
+	if _, err := guardPool.Exec(context.Background(), `UPDATE admins SET totp_last_used_step = NULL`); err != nil {
+		t.Fatalf("replay-guard reset: %v", err)
+	}
 }
 
 func expectStatus(t *testing.T, resp *http.Response, want int, path string) {
@@ -665,7 +694,29 @@ func TestEndToEnd(t *testing.T) {
 
 	// Peer config download (real private key, no redaction)
 	peerID := firstID(t, "/api/peers", token)
-	cfgResp := rawGet(t, baseURL+"/api/peers/"+peerID+"/config", token)
+	// Exporting a private key needs an MFA step-up: the old cookie-only GET is
+	// gone, and the POST without a code is refused.
+	getCfgReq, _ := http.NewRequest("GET", baseURL+"/api/peers/"+peerID+"/config", nil)
+	for _, ck := range token.jar {
+		getCfgReq.AddCookie(ck)
+	}
+	if getCfgResp, err := http.DefaultClient.Do(getCfgReq); err != nil {
+		t.Fatalf("GET /api/peers/{id}/config: %v", err)
+	} else {
+		getCfgResp.Body.Close()
+		if getCfgResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("GET /api/peers/{id}/config: status %d, want 405", getCfgResp.StatusCode)
+		}
+	}
+	noCodeCfg := rawPost(t, baseURL+"/api/peers/"+peerID+"/config", token, map[string]string{})
+	if noCodeCfg.status != 400 || !strings.Contains(string(noCodeCfg.body), "mfa_required") {
+		t.Fatalf("POST /api/peers/{id}/config without code: status %d body %s, want 400 mfa_required", noCodeCfg.status, noCodeCfg.body)
+	}
+	cfgPost := rawPost(t, baseURL+"/api/peers/"+peerID+"/config", token, map[string]string{"code": actorCode()})
+	if cfgPost.status != 200 {
+		t.Fatalf("POST /api/peers/{id}/config with code: status %d body %s", cfgPost.status, cfgPost.body)
+	}
+	cfgResp := string(cfgPost.body)
 	if !strings.Contains(cfgResp, "PrivateKey = ") || strings.Contains(cfgResp, "[REDACTED]") {
 		t.Fatalf("peer config invalid:\n%s", cfgResp)
 	}
@@ -1161,6 +1212,124 @@ func TestEndToEnd(t *testing.T) {
 	}
 	if st := claimStatus(expToken); st["valid"] != false || st["reason"] != "expired" {
 		t.Fatalf("expired claim status = %v, want expired", st)
+	}
+
+	// ---- Suspension is durable: a pending invite cannot undo it ----
+	// Regression: claiming a still-pending invite used to flip a suspended
+	// user back to active and provision a fresh peer.
+	susInvResp, susInvOut := api(t, "POST", "/api/users", token, map[string]string{
+		"email": "suspendclaim@example.com", "full_name": "Suspend Claim",
+	})
+	expectStatus(t, susInvResp, 201, "POST /api/users (suspend-claim)")
+	susLink, _ := susInvOut["invite_link"].(string)
+	susToken := strings.TrimPrefix(susLink, "https://console.test/claim/")
+	var susUserID string
+	if err := poolX.QueryRow(context.Background(),
+		`SELECT user_id::text FROM invites WHERE token_hash = $1`, tokenHash(susToken)).Scan(&susUserID); err != nil {
+		t.Fatalf("suspend-claim user id: %v", err)
+	}
+	userState := func() (status string, peers int) {
+		t.Helper()
+		if err := poolX.QueryRow(context.Background(), `
+			SELECT u.status, (SELECT count(*) FROM peers p WHERE p.user_id = u.id)
+			FROM users u WHERE u.id = $1`, susUserID).Scan(&status, &peers); err != nil {
+			t.Fatalf("suspend-claim user state: %v", err)
+		}
+		return status, peers
+	}
+	resp, _ = api(t, "POST", "/api/users/"+susUserID+"/suspend", token, nil)
+	expectStatus(t, resp, 200, "POST /api/users/{id}/suspend (pending invite)")
+	if st := claimStatus(susToken); st["valid"] != false {
+		t.Fatalf("claim status after suspend = %v, want not valid", st)
+	}
+	resp, _ = api(t, "POST", "/api/claim", "", map[string]string{
+		"token": susToken, "full_name": "Suspend Claim", "public_key": "",
+	})
+	expectStatus(t, resp, 404, "POST /api/claim (user suspended)")
+	if status, peers := userState(); status != "suspended" || peers != 0 {
+		t.Fatalf("after claim attempt: status=%s peers=%d, want suspended/0", status, peers)
+	}
+	// Defence in depth: even an invite row that survived suspension (e.g.
+	// written by an older build) is refused while the user is suspended.
+	leftover := "leftover-" + randomHex(16)
+	if _, err := poolX.Exec(context.Background(), `
+		INSERT INTO invites (user_id, token_hash, expires_at) VALUES ($1, $2, now() + interval '1 hour')
+	`, susUserID, tokenHash(leftover)); err != nil {
+		t.Fatalf("insert leftover invite: %v", err)
+	}
+	if st := claimStatus(leftover); st["valid"] != false || st["reason"] != "revoked" {
+		t.Fatalf("leftover invite status = %v, want revoked", st)
+	}
+	resp, _ = api(t, "POST", "/api/claim", "", map[string]string{
+		"token": leftover, "full_name": "Suspend Claim", "public_key": "",
+	})
+	expectStatus(t, resp, 404, "POST /api/claim (leftover invite, user suspended)")
+	if status, peers := userState(); status != "suspended" || peers != 0 {
+		t.Fatalf("after leftover claim: status=%s peers=%d, want suspended/0", status, peers)
+	}
+	if _, err := poolX.Exec(context.Background(), `DELETE FROM invites WHERE token_hash = $1`, tokenHash(leftover)); err != nil {
+		t.Fatalf("drop leftover invite: %v", err)
+	}
+	// Resuming a user who never claimed returns them to 'invited' (not
+	// 'active' with no peer); the admin then re-invites them.
+	resp, _ = api(t, "POST", "/api/users/"+susUserID+"/resume", token, nil)
+	expectStatus(t, resp, 200, "POST /api/users/{id}/resume (never claimed)")
+	if status, _ := userState(); status != "invited" {
+		t.Fatalf("resumed never-claimed user status = %s, want invited", status)
+	}
+	resp, _ = api(t, "POST", "/api/users/"+susUserID+"/resume", token, nil)
+	expectStatus(t, resp, 409, "POST /api/users/{id}/resume (not suspended)")
+	resp, reinvOut := api(t, "POST", "/api/users/"+susUserID+"/resend-invite", token, nil)
+	expectStatus(t, resp, 200, "POST /api/users/{id}/resend-invite (after resume)")
+	reinvLink, _ := reinvOut["invite_link"].(string)
+	resp, _ = api(t, "POST", "/api/claim", "", map[string]string{
+		"token": strings.TrimPrefix(reinvLink, "https://console.test/claim/"), "full_name": "Suspend Claim", "public_key": "",
+	})
+	expectStatus(t, resp, 200, "POST /api/claim (re-invited after resume)")
+	if status, peers := userState(); status != "active" || peers != 1 {
+		t.Fatalf("after re-invite claim: status=%s peers=%d, want active/1", status, peers)
+	}
+
+	// ---- Concurrent claims of one token create exactly one peer ----
+	raceInvResp, raceInvOut := api(t, "POST", "/api/users", token, map[string]string{
+		"email": "raceclaim@example.com", "full_name": "Race Claim",
+	})
+	expectStatus(t, raceInvResp, 201, "POST /api/users (race claim)")
+	raceLink, _ := raceInvOut["invite_link"].(string)
+	raceToken := strings.TrimPrefix(raceLink, "https://console.test/claim/")
+	const racers = 8
+	raceCodes := make(chan int, racers)
+	var raceWG sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		raceWG.Add(1)
+		go func() {
+			defer raceWG.Done()
+			body, _ := json.Marshal(map[string]string{"token": raceToken, "full_name": "Race Claim", "public_key": ""})
+			r, err := http.Post(baseURL+"/api/claim", "application/json", bytes.NewReader(body))
+			if err != nil {
+				raceCodes <- 0
+				return
+			}
+			r.Body.Close()
+			raceCodes <- r.StatusCode
+		}()
+	}
+	raceWG.Wait()
+	close(raceCodes)
+	raceOK := 0
+	for c := range raceCodes {
+		if c == 200 {
+			raceOK++
+		}
+	}
+	var racePeers int
+	if err := poolX.QueryRow(context.Background(), `
+		SELECT count(*) FROM peers p JOIN users u ON u.id = p.user_id WHERE u.email = 'raceclaim@example.com'
+	`).Scan(&racePeers); err != nil {
+		t.Fatalf("race claim peers: %v", err)
+	}
+	if raceOK != 1 || racePeers != 1 {
+		t.Fatalf("concurrent claims: %d succeeded, %d peers; want exactly 1 and 1", raceOK, racePeers)
 	}
 
 	// ---- Admins: list scan regression + invite + reset password ----
@@ -2120,7 +2289,9 @@ func TestEndToEnd(t *testing.T) {
 	if expPeerID == "" {
 		t.Fatal("expiry claim peer not found in peer list")
 	}
-	expLinkResp, expLinkOut := api(t, "POST", "/api/peers/"+expPeerID+"/config-link", token, nil)
+	noCodeLink, _ := api(t, "POST", "/api/peers/"+expPeerID+"/config-link", token, nil)
+	expectStatus(t, noCodeLink, 400, "POST /api/peers/{id}/config-link without MFA code")
+	expLinkResp, expLinkOut := api(t, "POST", "/api/peers/"+expPeerID+"/config-link", token, map[string]string{"code": actorCode()})
 	expectStatus(t, expLinkResp, 201, "POST /api/peers/{id}/config-link (custom expiry)")
 	if h, _ := expLinkOut["expires_in_hours"].(float64); h != 6 {
 		t.Fatalf("peer claim expires_in_hours = %v, want 6", expLinkOut["expires_in_hours"])
@@ -2509,7 +2680,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("S3 object %q still present after manual delete", s3Key1)
 	}
 	s3ListAfterDelete := rawGet(t, baseURL+"/api/backup/list", token)
-	if strings.Contains(s3ListAfterDelete, s3Filename1) {
+	if strings.Contains(s3ListAfterDelete, `"`+s3Filename1+`"`) { // exact name: a same-second .enc backup shares the prefix
 		t.Fatalf("local backup %q still listed after delete: %s", s3Filename1, s3ListAfterDelete)
 	}
 	retentionResp, _ := api(t, "PATCH", "/api/config/backup-settings/schedule", token, map[string]interface{}{

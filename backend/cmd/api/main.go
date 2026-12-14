@@ -291,7 +291,7 @@ func main() {
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(api.RequirePermission(authz.NetworkSecrets))
-				r.Get("/peers/{id}/config", api.GetPeerConfig(store))
+				r.Post("/peers/{id}/config", api.GetPeerConfig(store)) // step-up gated
 				r.Post("/peers/{id}/config-link", api.CreatePeerAccessLink(store))
 				r.Post("/peers/{id}/resend-config-email", api.ResendPeerConfigEmail(store))
 				r.Post("/servers/{id}/host-config", api.GetServerHostConfig(store))

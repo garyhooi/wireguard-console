@@ -230,10 +230,10 @@ func TestTOTPVerifyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateCode: %v", err)
 	}
-	if !auth.VerifyTOTP(key.Secret(), code) {
+	if _, ok := auth.MatchTOTPStep(key.Secret(), code, time.Now()); !ok {
 		t.Error("fresh authenticator code must verify")
 	}
-	if auth.VerifyTOTP(key.Secret(), "000000") && code != "000000" {
+	if _, ok := auth.MatchTOTPStep(key.Secret(), "000000", time.Now()); ok && code != "000000" {
 		t.Error("wrong code must not verify")
 	}
 	if !strings.HasPrefix(key.URL(), "otpauth://totp/") {

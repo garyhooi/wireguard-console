@@ -9,12 +9,23 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 vi.mock('../../lib/api', () => ({
   apiJson: vi.fn(),
   apiFetch: vi.fn(),
+  // Used by the ConfirmMFA step-up modal when an action is rejected.
+  isMFAEnrollmentRequired: () => false,
 }))
 
-import { apiJson } from '../../lib/api'
+// ConfirmMFA (the step-up modal) would otherwise ask the server for passkey
+// availability; keep WebAuthn/fetch out of these tests.
+const mfaMocks = vi.hoisted(() => ({
+  getMFAStatus: vi.fn(async () => ({ passkey_available: false, factors: [] })),
+  startPasskeyStepUp: vi.fn(),
+}))
+vi.mock('../../lib/mfaClient', () => mfaMocks)
+
+import { apiFetch, apiJson } from '../../lib/api'
 import { PeersPage } from '../_authenticated/peers'
 
 const apiJsonMock = vi.mocked(apiJson)
+const apiFetchMock = vi.mocked(apiFetch)
 
 interface CreatePeerBody {
   name: string
@@ -57,6 +68,8 @@ const USERS = [
 /** Every read the page performs; POST /api/peers is answered per test. */
 async function defaultReads(path: string): Promise<unknown> {
   if (path === '/api/config/smtp') return { configured: false }
+  // Grace window off: gated actions open ConfirmMFA immediately.
+  if (path === '/api/config/step-up') return { step_up_minutes: 0 }
   if (path === '/api/peers') return [PEER]
   if (path === '/api/servers') return SERVERS
   if (path === '/api/users') return USERS
@@ -231,5 +244,89 @@ describe('PeersPage resilient Add Peer flow', () => {
     const alert = await within(dialog).findByRole('alert')
     expect(alert.textContent).toBe('server is read-only')
     expect(alert.className).toMatch(/text-red/)
+  })
+})
+
+/** Fill the ConfirmMFA step-up modal with a code and authorize. */
+async function submitStepUpCode(code = '123456') {
+  const dialog = await screen.findByRole('dialog')
+  fireEvent.change(within(dialog).getByLabelText('Authenticator or recovery code'), {
+    target: { value: code },
+  })
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Authorize' }))
+}
+
+describe('PeersPage peer secrets require MFA step-up', () => {
+  beforeEach(() => {
+    apiJsonMock.mockReset()
+    apiJsonMock.mockImplementation(defaultReads)
+    apiFetchMock.mockReset()
+    // jsdom has no object URLs; the download path needs both.
+    URL.createObjectURL = vi.fn(() => 'blob:config')
+    URL.revokeObjectURL = vi.fn()
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('downloads a config only via POST with the step-up code', async () => {
+    apiFetchMock.mockResolvedValue(new Response('[Interface]\nPrivateKey = k\n', { status: 200 }))
+
+    renderPage()
+    await waitFor(() => expect(screen.getByText('Alice MacBook')).toBeTruthy())
+    fireEvent.click(screen.getByText('Config'))
+
+    // The modal opens first; nothing is fetched before the admin proves MFA.
+    await screen.findByRole('dialog')
+    expect(apiFetchMock).not.toHaveBeenCalled()
+
+    await submitStepUpCode('654321')
+    await waitFor(() =>
+      expect(apiFetchMock).toHaveBeenCalledWith('/api/peers/p1/config', {
+        method: 'POST',
+        body: { code: '654321' },
+      }),
+    )
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(URL.createObjectURL).toHaveBeenCalled()
+  })
+
+  it('keeps the modal open with the error when the code is rejected', async () => {
+    apiFetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ error: 'Invalid verification code', code: 'mfa_invalid' }), { status: 401 }),
+    )
+
+    renderPage()
+    await waitFor(() => expect(screen.getByText('Alice MacBook')).toBeTruthy())
+    fireEvent.click(screen.getByText('QR'))
+    await submitStepUpCode('000000')
+
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() => expect(within(dialog).getByText('Invalid verification code')).toBeTruthy())
+    expect(URL.createObjectURL).not.toHaveBeenCalled()
+  })
+
+  it('re-sends the config link with the step-up code', async () => {
+    apiJsonMock.mockImplementation(async (path, init) => {
+      if (path === '/api/peers/p1/resend-config-email' && init?.method === 'POST') {
+        return { status: 'resent', config_link: 'https://console.test/peer-config/abc' }
+      }
+      return defaultReads(path)
+    })
+
+    renderPage()
+    await waitFor(() => expect(screen.getByText('Alice MacBook')).toBeTruthy())
+    fireEvent.click(screen.getByText('Email link'))
+    const confirmDialog = await screen.findByRole('dialog')
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Resend email' }))
+
+    await submitStepUpCode('112233')
+    await waitFor(() =>
+      expect(apiJsonMock).toHaveBeenCalledWith('/api/peers/p1/resend-config-email', {
+        method: 'POST',
+        body: { code: '112233' },
+      }),
+    )
   })
 })

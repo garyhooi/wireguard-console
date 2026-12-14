@@ -26,50 +26,75 @@ func ClaimUser(store *Store) http.HandlerFunc {
 
 		ctx := context.Background()
 
-		// Find pending invite
-		var invite struct {
-			ID        uuid.UUID
-			UserID    uuid.UUID
-			ExpiresAt time.Time
+		// Key material is generated before the transaction so the row locks
+		// below are held only for the database work.
+		peerKey, err := wgtypes.GenerateKey()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to generate key")
+			return
 		}
-		err := store.pool.QueryRow(ctx, `
-			SELECT id, user_id, expires_at
-			FROM invites
-			WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > now()
-		`, hashToken(req.Token)).Scan(&invite.ID, &invite.UserID, &invite.ExpiresAt)
+		// Keep the generated private key (encrypted) so the console can
+		// re-download this peer's config later.
+		encSvc, err := auth.NewEncryptionService()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "Encryption is not configured")
+			return
+		}
+		privEnc, err := encSvc.Encrypt(peerKey.String())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to encrypt peer key")
+			return
+		}
 
+		// Consuming the invite, activating the user and creating the peer is
+		// one transaction: either all of it happens or none of it does, and
+		// the row locks serialise concurrent claims of the same token.
+		tx, err := store.pool.Begin(ctx)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to begin transaction")
+			return
+		}
+		defer tx.Rollback(ctx)
+
+		// Only a user still awaiting activation may claim. A suspended or
+		// removed user's leftover invite must not undo the admin's action.
+		var inviteID, userID uuid.UUID
+		err = tx.QueryRow(ctx, `
+			SELECT i.id, i.user_id
+			FROM invites i
+			JOIN users u ON u.id = i.user_id
+			WHERE i.token_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+			  AND u.status = 'invited'
+			FOR UPDATE OF i, u
+		`, hashToken(req.Token)).Scan(&inviteID, &userID)
 		if err != nil {
 			writeError(w, http.StatusNotFound, "Invalid or expired invite")
 			return
 		}
 
-		// Update user status
-		now := time.Now()
-		_, err = store.pool.Exec(ctx, `
-			UPDATE users
-			SET status = 'active', activated_at = $1, updated_at = now()
-			WHERE id = $2
-		`, now, invite.UserID)
-
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Failed to activate user")
-			return
-		}
-
-		// Mark invite as accepted
-		_, err = store.pool.Exec(ctx, `
-			UPDATE invites SET accepted_at = now() WHERE id = $1
-		`, invite.ID)
-
+		tag, err := tx.Exec(ctx, `
+			UPDATE invites SET accepted_at = now() WHERE id = $1 AND accepted_at IS NULL
+		`, inviteID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to update invite")
 			return
 		}
+		if tag.RowsAffected() != 1 {
+			writeError(w, http.StatusNotFound, "Invalid or expired invite")
+			return
+		}
 
-		// Generate peer
-		peerKey, err := wgtypes.GenerateKey()
+		tag, err = tx.Exec(ctx, `
+			UPDATE users
+			SET status = 'active', activated_at = now(), updated_at = now()
+			WHERE id = $1 AND status = 'invited'
+		`, userID)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Failed to generate key")
+			writeError(w, http.StatusInternalServerError, "Failed to activate user")
+			return
+		}
+		if tag.RowsAffected() != 1 {
+			writeError(w, http.StatusNotFound, "Invalid or expired invite")
 			return
 		}
 
@@ -85,7 +110,7 @@ func ClaimUser(store *Store) http.HandlerFunc {
 			MTU                 int
 			PersistentKeepalive int
 		}
-		err = store.pool.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			SELECT id, listen_port, network_cidr::text, dns_servers, default_allowed_ips,
 			       server_public_key, public_endpoint, mtu, persistent_keepalive
 			FROM servers
@@ -100,34 +125,26 @@ func ClaimUser(store *Store) http.HandlerFunc {
 		}
 
 		// Allocate the next free IP in the server's network.
-		allowedIP, err := nextAvailableIP(ctx, store.pool, server.ID.String())
+		allowedIP, err := nextAvailableIP(ctx, tx, server.ID.String())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "No free addresses on the server: "+err.Error())
 			return
 		}
 
-		// Keep the generated private key (encrypted) so the console can
-		// re-download this peer's config later.
-		encSvc, err := auth.NewEncryptionService()
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Encryption is not configured")
-			return
-		}
-		privEnc, err := encSvc.Encrypt(peerKey.String())
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Failed to encrypt peer key")
-			return
-		}
-
 		// Create peer
 		peerID := uuid.New()
-		_, err = store.pool.Exec(ctx, `
+		_, err = tx.Exec(ctx, `
 			INSERT INTO peers (id, user_id, server_id, name, public_key, allowed_ip, preshared_key_encrypted, private_key_encrypted, status)
 			VALUES ($1, $2, $3, $4, $5, $6, '', $7, 'active')
-		`, peerID, invite.UserID, server.ID, req.FullName+"'s Device", peerKey.PublicKey().String(), allowedIP, privEnc)
+		`, peerID, userID, server.ID, req.FullName+"'s Device", peerKey.PublicKey().String(), allowedIP, privEnc)
 
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to create peer")
+			return
+		}
+
+		if err := tx.Commit(ctx); err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to complete claim")
 			return
 		}
 
@@ -168,9 +185,12 @@ func GetClaimLinkStatus(store *Store) http.HandlerFunc {
 		ctx := context.Background()
 		var acceptedAt *time.Time
 		var expiresAt time.Time
+		var userStatus string
 		err := store.pool.QueryRow(ctx, `
-			SELECT accepted_at, expires_at FROM invites WHERE token_hash = $1
-		`, hashToken(token)).Scan(&acceptedAt, &expiresAt)
+			SELECT i.accepted_at, i.expires_at, u.status
+			FROM invites i JOIN users u ON u.id = i.user_id
+			WHERE i.token_hash = $1
+		`, hashToken(token)).Scan(&acceptedAt, &expiresAt, &userStatus)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]interface{}{"valid": false, "reason": "invalid"})
 			return
@@ -181,6 +201,11 @@ func GetClaimLinkStatus(store *Store) http.HandlerFunc {
 		}
 		if !time.Now().Before(expiresAt) {
 			writeJSON(w, http.StatusOK, map[string]interface{}{"valid": false, "reason": "expired"})
+			return
+		}
+		// Mirrors ClaimUser: a suspended/removed user's invite cannot be used.
+		if userStatus != "invited" {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"valid": false, "reason": "revoked"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"valid": true, "reason": "ok"})

@@ -22,9 +22,16 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
+// dbQuerier is satisfied by both *pgxpool.Pool and pgx.Tx, so read helpers
+// can run inside a caller's transaction.
+type dbQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
 // nextAvailableIP returns the first unused host address in the server's
 // network CIDR (starting at .2 — .1 is treated as the gateway).
-func nextAvailableIP(ctx context.Context, pool *pgxpool.Pool, serverID string) (string, error) {
+func nextAvailableIP(ctx context.Context, pool dbQuerier, serverID string) (string, error) {
 	var cidr string
 	if err := pool.QueryRow(ctx, `SELECT network_cidr::text FROM servers WHERE id = $1`, serverID).Scan(&cidr); err != nil {
 		return "", fmt.Errorf("server not found: %w", err)
@@ -462,6 +469,11 @@ func DeletePeer(store *Store) http.HandlerFunc {
 	}
 }
 
+// GetPeerConfig returns a peer's full client config, private key included.
+//
+// Served as POST (not GET) with an MFA step-up, like the server host config:
+// a session cookie alone must not be enough to export peer private keys.
+// Only active peers are served, matching the public access-link path.
 func GetPeerConfig(store *Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		peerID, err := parseUUID(r.PathValue("id"))
@@ -471,6 +483,16 @@ func GetPeerConfig(store *Store) http.HandlerFunc {
 		}
 
 		ctx := context.Background()
+		adminID := getAdminID(r)
+
+		req, err := decodeStepUpRequest(r)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid request body")
+			return
+		}
+		if !verifyActorMFA(w, r, ctx, store, adminID, req.Code) {
+			return
+		}
 
 		var peer db.Peer
 		var server db.Server
@@ -486,6 +508,10 @@ func GetPeerConfig(store *Store) http.HandlerFunc {
 
 		if err != nil {
 			writeError(w, http.StatusNotFound, "Peer not found")
+			return
+		}
+		if peer.Status != "active" {
+			writeError(w, http.StatusConflict, errPeerNotActive.Error())
 			return
 		}
 
@@ -526,6 +552,8 @@ func GetPeerConfig(store *Store) http.HandlerFunc {
 
 		config := generateWireGuardConfig(&peer, &server, privKey)
 
+		logAudit(ctx, store, adminID, "peer.config.download", "peer", peerID.String(), nil)
+
 		w.Header().Set("Content-Type", "text/plain")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", configFileName(peer.Name)))
 		w.Write([]byte(config))
@@ -563,6 +591,17 @@ func ResendPeerConfigEmail(store *Store) http.HandlerFunc {
 		}
 		ctx := context.Background()
 		adminID := getAdminID(r)
+
+		// The response carries the config link (for copying when SMTP is not
+		// configured), which serves the peer's private key: step-up required.
+		req, err := decodeStepUpRequest(r)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid request body")
+			return
+		}
+		if !verifyActorMFA(w, r, ctx, store, adminID, req.Code) {
+			return
+		}
 
 		var userID uuid.UUID
 		var peerName string

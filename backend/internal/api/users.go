@@ -139,7 +139,7 @@ func CreateUser(store *Store) http.HandlerFunc {
 		case err == nil && curStatus == "removed":
 			// Revive the old row.
 			if _, err := store.pool.Exec(ctx, `
-				UPDATE users SET full_name = $2, department_id = $3, status = 'invited', updated_at = now()
+				UPDATE users SET full_name = $2, department_id = $3, status = 'invited', activated_at = NULL, updated_at = now()
 				WHERE id = $1
 			`, existingID, req.FullName, req.DepartmentID); err != nil {
 				writeError(w, http.StatusInternalServerError, "Failed to revive user")
@@ -443,6 +443,17 @@ func SuspendUser(store *Store) http.HandlerFunc {
 			return
 		}
 
+		// Revoke any unclaimed invite: suspension must be durable, and a
+		// pending invite link would otherwise let the user re-activate
+		// themselves (ClaimUser also refuses non-'invited' users).
+		_, err = tx.Exec(ctx, `
+			DELETE FROM invites WHERE user_id = $1 AND accepted_at IS NULL
+		`, userID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to revoke pending invitation")
+			return
+		}
+
 		if err := tx.Commit(ctx); err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to commit transaction")
 			return
@@ -477,11 +488,21 @@ func ResumeUser(store *Store) http.HandlerFunc {
 		}
 		defer tx.Rollback(ctx)
 
-		_, err = tx.Exec(ctx, `
-			UPDATE users SET status = 'active', updated_at = now() WHERE id = $1
+		// A user suspended before ever claiming their invite goes back to
+		// 'invited' (not 'active'): they have no peer yet, and the admin can
+		// issue a fresh invite with resend-invite.
+		tag, err := tx.Exec(ctx, `
+			UPDATE users
+			SET status = CASE WHEN activated_at IS NULL THEN 'invited' ELSE 'active' END,
+			    updated_at = now()
+			WHERE id = $1 AND status = 'suspended'
 		`, userID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to resume user")
+			return
+		}
+		if tag.RowsAffected() == 0 {
+			writeError(w, http.StatusConflict, "User is not suspended")
 			return
 		}
 
